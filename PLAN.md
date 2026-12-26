@@ -1,4 +1,4 @@
-# `@jayrabari/context-gateway` — Full Architecture & Phased Implementation Plan
+# `@context-gateway` — Full Architecture & Phased Implementation Plan
 
 > **Folder-Scoped Context Gateway**: A security-first MCP gateway that sits strictly between AI coding agents and upstream communication providers (Gmail and Microsoft Teams / Work IQ), exposing only read-only, deterministic, folder-scoped context over stdio.
 
