@@ -204,7 +204,8 @@ export function normalizeTeamsMessage(raw: TeamsRawMessage): RawProviderMessage 
   if (cardTexts.length > 0) {
     const suffix = `\n[Adaptive Card]:\n${cardTexts.join("\n")}`;
     if (bodyHtml !== undefined) {
-      bodyHtml += `<pre>${cardTexts.join("\n")}</pre>`;
+      const escaped = cardTexts.join("\n").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      bodyHtml += `<pre>${escaped}</pre>`;
     } else {
       bodyText = (bodyText ?? "") + suffix;
     }
@@ -289,6 +290,9 @@ export class WorkIqTeamsMcpAdapter implements ProviderAdapter {
 
     const client = this.getClient(scope);
     const res = await client.callAllowlistedTool("fetch", { path: pinnedPath });
+    if (res.isError) {
+      throw new Error("Upstream Work IQ Teams MCP returned an error for fetch");
+    }
     const json = parsePayloadJson(res);
     const rawList =
       (json.value as TeamsRawMessage[] | undefined) ??
@@ -346,6 +350,11 @@ export class WorkIqTeamsMcpAdapter implements ProviderAdapter {
       displayTitle: "UI Probe",
       labelMaxThreads: 10,
       labelLookbackDays: 30,
+      accessMode: "read_only",
+      effectiveAccessMode: "read_only",
+      allowedRecipients: [],
+      maxDraftsPerDay: 20,
+      maxSendsPerDay: 5,
     };
 
     const client = this.getClient(fakeScope);

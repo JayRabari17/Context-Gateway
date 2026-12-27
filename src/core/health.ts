@@ -14,6 +14,12 @@ export function checkNodeLtsAdvisory(versionStr: string = process.version): {
     return patch < tPatch;
   };
 
+  if (major < 24) {
+    return {
+      current: versionStr,
+      advisoryWarning: `Node ${versionStr} is below the required Node 24.12.0+ runtime baseline (node:sqlite requires Node 24+).`,
+    };
+  }
   if (major === 24 && isLessThan(24, 22, 3)) {
     return {
       current: versionStr,

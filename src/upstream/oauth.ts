@@ -50,20 +50,40 @@ export interface ProtectedResourceMetadata {
   scopes_supported?: string[];
 }
 
+/**
+ * Discovers OAuth 2.0 Protected Resource Metadata per RFC 9728, checking both
+ * the path-suffixed well-known URL and the origin root fallback.
+ */
 export async function discoverOAuthProtectedResource(
   mcpEndpointUrl: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<ProtectedResourceMetadata | null> {
   try {
     const endpoint = new URL(mcpEndpointUrl);
-    const wellKnown = new URL("/.well-known/oauth-protected-resource", endpoint.origin);
-    const res = await fetchImpl(wellKnown.toString(), {
-      headers: { Accept: "application/json" },
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as ProtectedResourceMetadata;
-    if (!data || typeof data.resource !== "string") return null;
-    return data;
+    const trimmedPath = endpoint.pathname.replace(/\/+$/, "");
+    const candidates: string[] = [];
+    if (trimmedPath && trimmedPath !== "/") {
+      candidates.push(
+        new URL(`/.well-known/oauth-protected-resource${trimmedPath}`, endpoint.origin).toString()
+      );
+    }
+    candidates.push(new URL("/.well-known/oauth-protected-resource", endpoint.origin).toString());
+
+    for (const candidateUrl of candidates) {
+      try {
+        const res = await fetchImpl(candidateUrl, {
+          headers: { Accept: "application/json" },
+        });
+        if (!res.ok) continue;
+        const data = (await res.json()) as ProtectedResourceMetadata;
+        if (data && typeof data.resource === "string") {
+          return data;
+        }
+      } catch {
+        continue;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
@@ -113,6 +133,7 @@ export async function refreshOAuthCredential(
 /**
  * Resolves a valid Bearer access token from OS Keychain (`SecretStore`),
  * transparently refreshing expired OAuth credentials when refresh metadata exists.
+ * Fails closed (returns undefined) if a token is expired and cannot be refreshed.
  */
 export async function resolveBearerTokenFromVault(
   secretStore: SecretStore,
@@ -137,6 +158,10 @@ export async function resolveBearerTokenFromVault(
     if (refreshed) {
       await secretStore.setSecret(credentialRef, JSON.stringify(refreshed));
       return refreshed.accessToken;
+    }
+    // Fail closed if token is actually expired rather than sending a stale token
+    if (parsed.expiresAtEpochSec <= nowSec) {
+      return undefined;
     }
   }
 

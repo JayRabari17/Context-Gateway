@@ -91,12 +91,17 @@ function buildTransport(spec: UpstreamTransportSpec): Transport {
   }
   if (spec.type === "stdio") {
     // Never invoke shell wrappers; pass command + args array + scrubbed env only.
-    return new StdioClientTransport({
+    const transport = new StdioClientTransport({
       command: spec.command,
       args: spec.args,
       env: scrubChildEnvironment(process.env, spec.env),
       stderr: "pipe",
     });
+    // Drain stderr pipe so noisy upstream children never block on a full 64KB buffer
+    transport.stderr?.on("data", () => {
+      // Intentionally drained to prevent pipe deadlock while keeping stdout pure JSON-RPC
+    });
+    return transport;
   }
 
   return new StreamableHTTPClientTransport(new URL(spec.url), {
@@ -118,11 +123,11 @@ export async function probeAndComputeSchemaHash(
 ): Promise<{ schemaHash: string; tools: ToolSchemaDefinition[] }> {
   const client = new Client({
     name: "@jayrabari/context-gateway-schema-probe",
-    version: "0.1.0",
+    version: "0.2.0",
   });
   const transport = buildTransport(transportSpec);
-  await client.connect(transport);
   try {
+    await client.connect(transport);
     const listResult = await client.listTools(undefined, { cacheMode: "bypass" });
     const tools: ToolSchemaDefinition[] = listResult.tools.map((t) => ({
       name: t.name,
@@ -134,7 +139,11 @@ export async function probeAndComputeSchemaHash(
       tools,
     };
   } finally {
-    await client.close();
+    try {
+      await client.close();
+    } catch {
+      await transport.close?.();
+    }
   }
 }
 
@@ -149,11 +158,17 @@ export class PinnedMcpClient {
 
     const client = new Client({
       name: "@jayrabari/context-gateway-upstream-client",
-      version: "0.1.0",
+      version: "0.2.0",
     });
 
-    this.transport = buildTransport(this.spec.transport);
-    await client.connect(this.transport);
+    const transport = buildTransport(this.spec.transport);
+    try {
+      await client.connect(transport);
+    } catch (err) {
+      await transport.close?.().catch(() => {});
+      throw err;
+    }
+    this.transport = transport;
     this.client = client;
     return client;
   }
@@ -206,6 +221,9 @@ export class PinnedMcpClient {
     if (this.client) {
       await this.client.close();
       this.client = null;
+      this.transport = null;
+    } else if (this.transport) {
+      await this.transport.close?.();
       this.transport = null;
     }
   }

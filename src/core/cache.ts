@@ -9,7 +9,7 @@ export interface L1CacheEntry<T> {
 
 /**
  * Workspace-scoped L1 in-memory LRU cache with strict TTL expiration.
- * Keys must always be prefixed with `workspaceId` so entries never cross
+ * Keys are length-prefixed JSON tuples so entries never collide or cross
  * workspace boundaries.
  */
 export class L1MemoryCache<T = unknown> {
@@ -21,7 +21,7 @@ export class L1MemoryCache<T = unknown> {
   }
 
   static buildKey(workspaceId: string, contextId: string, suffix = ""): string {
-    return `${workspaceId}:${contextId}:${suffix}`;
+    return JSON.stringify([workspaceId, contextId, suffix]);
   }
 
   get(key: string, nowMs = Date.now()): T | undefined {
@@ -37,7 +37,7 @@ export class L1MemoryCache<T = unknown> {
   }
 
   set(key: string, value: T, ttlSeconds: number, nowMs = Date.now()): void {
-    if (ttlSeconds <= 0) return;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
     if (this.store.has(key)) {
       this.store.delete(key);
     } else if (this.store.size >= this.maxEntries) {
@@ -53,9 +53,9 @@ export class L1MemoryCache<T = unknown> {
   }
 
   clearWorkspace(workspaceId: string): void {
-    const prefix = `${workspaceId}:`;
+    const prefix = `${JSON.stringify(workspaceId)},`;
     for (const key of this.store.keys()) {
-      if (key.startsWith(prefix)) {
+      if (key.startsWith(`[${prefix}`)) {
         this.store.delete(key);
       }
     }
@@ -68,12 +68,20 @@ export class L1MemoryCache<T = unknown> {
 
 const L2_KEY_REF = "l2_cache_master_key";
 
+export class CorruptedCacheKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CorruptedCacheKeyError";
+  }
+}
+
 /**
  * Optional L2 AES-256-GCM encrypted SQLite cache (opt-in per workspace via `cache_mode = 'encrypted_disk'`).
  * Master encryption key lives strictly in OS Keychain (`SecretStore`).
  */
 export class L2EncryptedSqliteCache {
   private cachedKey: Buffer | null = null;
+  private inflightKeyPromise: Promise<Buffer> | null = null;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -95,18 +103,35 @@ export class L2EncryptedSqliteCache {
 
   private async getOrCreateKey(): Promise<Buffer> {
     if (this.cachedKey) return this.cachedKey;
-    const existing = await this.secretStore.getSecret(L2_KEY_REF);
-    if (existing) {
-      const decoded = Buffer.from(existing, "base64");
-      if (decoded.length === 32) {
+    if (this.inflightKeyPromise) return this.inflightKeyPromise;
+
+    this.inflightKeyPromise = (async () => {
+      const existing = await this.secretStore.getSecret(L2_KEY_REF);
+      if (existing !== null) {
+        const decoded = Buffer.from(existing, "base64");
+        if (decoded.length !== 32) {
+          throw new CorruptedCacheKeyError(
+            "Stored L2 cache master key has invalid length (expected 32 bytes); refusing to silently overwrite."
+          );
+        }
         this.cachedKey = decoded;
         return decoded;
       }
+      const fresh = crypto.randomBytes(32);
+      await this.secretStore.setSecret(L2_KEY_REF, fresh.toString("base64"));
+      this.cachedKey = fresh;
+      return fresh;
+    })();
+
+    try {
+      return await this.inflightKeyPromise;
+    } finally {
+      this.inflightKeyPromise = null;
     }
-    const fresh = crypto.randomBytes(32);
-    await this.secretStore.setSecret(L2_KEY_REF, fresh.toString("base64"));
-    this.cachedKey = fresh;
-    return fresh;
+  }
+
+  private static buildAad(workspaceId: string, cacheKey: string, expiresAt: number): Buffer {
+    return Buffer.from(`${workspaceId}:${cacheKey}:${expiresAt}`, "utf8");
   }
 
   async get(
@@ -130,10 +155,10 @@ export class L2EncryptedSqliteCache {
       | undefined;
 
     if (!row) return undefined;
-    if (nowEpochSec >= row.expires_at) {
+    if (!Number.isFinite(row.expires_at) || nowEpochSec >= row.expires_at) {
       this.db
-        .prepare("DELETE FROM encrypted_cache WHERE cache_key = ?")
-        .run(cacheKey);
+        .prepare("DELETE FROM encrypted_cache WHERE cache_key = ? AND workspace_id = ?")
+        .run(cacheKey, workspaceId);
       return undefined;
     }
 
@@ -142,8 +167,12 @@ export class L2EncryptedSqliteCache {
     const authTag = Buffer.from(row.auth_tag_b64, "base64");
     const ciphertext = Buffer.from(row.ciphertext_b64, "base64");
 
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAAD(Buffer.from(`${workspaceId}:${cacheKey}`, "utf8"));
+    if (iv.length !== 12 || authTag.length !== 16) {
+      throw new Error("Corrupted L2 cache entry: invalid IV or authentication tag length");
+    }
+
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+    decipher.setAAD(L2EncryptedSqliteCache.buildAad(workspaceId, cacheKey, row.expires_at));
     decipher.setAuthTag(authTag);
 
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
@@ -157,16 +186,16 @@ export class L2EncryptedSqliteCache {
     ttlSeconds: number,
     nowEpochSec = Math.floor(Date.now() / 1000)
   ): Promise<void> {
-    if (ttlSeconds <= 0) return;
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) return;
     const key = await this.getOrCreateKey();
     const iv = crypto.randomBytes(12);
+    const expiresAt = Math.floor(nowEpochSec + ttlSeconds);
 
-    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(Buffer.from(`${workspaceId}:${cacheKey}`, "utf8"));
+    const cipher = crypto.createCipheriv("aes-256-gcm", key, iv, { authTagLength: 16 });
+    cipher.setAAD(L2EncryptedSqliteCache.buildAad(workspaceId, cacheKey, expiresAt));
 
     const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     const authTag = cipher.getAuthTag();
-    const expiresAt = nowEpochSec + ttlSeconds;
 
     this.db
       .prepare(
@@ -187,6 +216,13 @@ export class L2EncryptedSqliteCache {
         ciphertext.toString("base64"),
         expiresAt
       );
+  }
+
+  clearWorkspace(workspaceId: string): number {
+    const res = this.db
+      .prepare("DELETE FROM encrypted_cache WHERE workspace_id = ?")
+      .run(workspaceId);
+    return Number(res.changes ?? 0);
   }
 
   pruneExpired(nowEpochSec = Math.floor(Date.now() / 1000)): number {

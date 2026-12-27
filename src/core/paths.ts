@@ -3,17 +3,18 @@ import os from "node:os";
 import path from "node:path";
 
 const WIN32 = process.platform === "win32";
+const MAX_SYMLINK_DEPTH = 40;
 
 /**
- * Strips Windows extended-length path prefixes (`\\?\` and `\\?\UNC\`).
+ * Strips Windows extended-length and device path prefixes (`\\?\`, `\\?\UNC\`, `\\.\`).
  */
 export function stripExtendedWindowsPrefix(p: string): string {
   if (!WIN32) return p;
-  if (p.startsWith("\\\\?\\UNC\\")) {
+  if (/^\\\\\?\\unc\\/i.test(p)) {
     return "\\\\" + p.slice("\\\\?\\UNC\\".length);
   }
-  if (p.startsWith("\\\\?\\")) {
-    return p.slice("\\\\?\\".length);
+  if (p.startsWith("\\\\?\\") || p.startsWith("\\\\.\\")) {
+    return p.slice(4);
   }
   return p;
 }
@@ -49,20 +50,48 @@ export function canonicalizeExistingPath(inputPath: string): string {
 }
 
 /**
- * Canonicalizes a path that may not exist yet by resolving the deepest existing
- * ancestor via `fs.realpathSync.native()` and appending remaining segments.
+ * Canonicalizes a path that may not exist yet, safely resolving dangling symlinks
+ * via `lstatSync` + `readlinkSync` so a dangling symlink into a workspace or `.git`
+ * cannot bypass storage safety checks.
  */
-export function canonicalizePossiblyMissingPath(inputPath: string): string {
+export function canonicalizePossiblyMissingPath(inputPath: string, depth = 0): string {
+  if (depth > MAX_SYMLINK_DEPTH) {
+    throw new UnsafeStoragePathError(`Symlink loop detected while resolving path: ${inputPath}`);
+  }
+  if (inputPath.includes("\0")) {
+    throw new UnsafeStoragePathError("Null byte is not permitted in filesystem path");
+  }
+
   const resolved = path.resolve(stripExtendedWindowsPrefix(inputPath));
   const pending: string[] = [];
   let cursor = resolved;
 
   while (true) {
-    if (fs.existsSync(cursor)) {
+    let lstat: fs.Stats | null = null;
+    try {
+      lstat = fs.lstatSync(cursor);
+    } catch {
+      lstat = null;
+    }
+
+    if (lstat !== null) {
+      if (lstat.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cursor);
+        const resolvedTarget = path.isAbsolute(linkTarget)
+          ? linkTarget
+          : path.resolve(path.dirname(cursor), linkTarget);
+        const targetWithPending =
+          pending.length > 0
+            ? path.join(resolvedTarget, ...pending.reverse())
+            : resolvedTarget;
+        return canonicalizePossiblyMissingPath(targetWithPending, depth + 1);
+      }
+
       const realBase = canonicalizeExistingPath(cursor);
       const joined = pending.length > 0 ? path.join(realBase, ...pending.reverse()) : realBase;
       return normalizePathForComparison(joined);
     }
+
     const parent = path.dirname(cursor);
     if (parent === cursor) {
       return normalizePathForComparison(resolved);
@@ -84,12 +113,28 @@ export function isPathInsideOrEqual(candidate: string, parent: string): boolean 
 }
 
 /**
- * Checks whether a path contains a `.git` path segment or resides inside a `.git` directory.
+ * Checks whether a path contains a `.git` path segment (including NTFS trailing dot/space
+ * aliases like `.git.` or `.git `) or resides inside a `.git` directory.
  */
 export function isInsideGitDirectory(targetPath: string): boolean {
   const normalized = normalizePathForComparison(targetPath);
   const segments = normalized.split(/[\\/]+/).filter(Boolean);
-  return segments.some((seg) => seg.toLowerCase() === ".git");
+  return segments.some((seg) => seg.replace(/[. ]+$/, "").toLowerCase() === ".git");
+}
+
+function validateEnvBaseDir(raw: string, varName: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes("\0")) {
+    throw new UnsafeStoragePathError(`Null byte is not permitted in ${varName}`);
+  }
+  const stripped = stripExtendedWindowsPrefix(trimmed);
+  if (!path.isAbsolute(stripped)) {
+    throw new UnsafeStoragePathError(`${varName} must be an absolute path: ${trimmed}`);
+  }
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(stripped)) {
+    throw new UnsafeStoragePathError(`Relative path traversal ('..') is not permitted in ${varName}`);
+  }
+  return trimmed;
 }
 
 /**
@@ -98,15 +143,19 @@ export function isInsideGitDirectory(targetPath: string): boolean {
 export function resolveStorageDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.CONTEXT_GATEWAY_HOME?.trim();
   if (override) {
-    return canonicalizePossiblyMissingPath(override);
+    return canonicalizePossiblyMissingPath(validateEnvBaseDir(override, "CONTEXT_GATEWAY_HOME"));
   }
 
   if (WIN32) {
-    const base = env.LOCALAPPDATA?.trim() || path.join(os.homedir(), "AppData", "Local");
+    const rawBase = env.LOCALAPPDATA?.trim();
+    const base = rawBase
+      ? validateEnvBaseDir(rawBase, "LOCALAPPDATA")
+      : path.join(os.homedir(), "AppData", "Local");
     return canonicalizePossiblyMissingPath(path.join(base, "context-gateway"));
   }
 
-  const xdg = env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config");
+  const rawXdg = env.XDG_CONFIG_HOME?.trim();
+  const xdg = rawXdg ? validateEnvBaseDir(rawXdg, "XDG_CONFIG_HOME") : path.join(os.homedir(), ".config");
   return canonicalizePossiblyMissingPath(path.join(xdg, "context-gateway"));
 }
 

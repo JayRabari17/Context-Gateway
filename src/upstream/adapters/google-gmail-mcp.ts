@@ -269,6 +269,9 @@ export class GoogleGmailMcpAdapter implements ProviderAdapter {
         thread_id: threadId,
         threadId,
       });
+      if (rawRes.isError) {
+        throw new Error("Upstream Gmail MCP returned an error for get_thread");
+      }
       const data = parsePayloadJson(rawRes);
       const rawMessages = (data.messages as GmailRawMessage[] | undefined) ?? [];
       return this.finalizeMessages(
@@ -292,6 +295,9 @@ export class GoogleGmailMcpAdapter implements ProviderAdapter {
         maxResults: maxThreads,
         max_results: maxThreads,
       });
+      if (searchRes.isError) {
+        throw new Error("Upstream Gmail MCP returned an error for search_threads");
+      }
       const searchJson = parsePayloadJson(searchRes);
       const threadsList = (searchJson.threads as Array<{ id?: string; threadId?: string }> | undefined) ?? [];
       const threadIds = threadsList
@@ -305,6 +311,7 @@ export class GoogleGmailMcpAdapter implements ProviderAdapter {
           thread_id: tid,
           threadId: tid,
         });
+        if (tRes.isError) continue;
         const tJson = parsePayloadJson(tRes);
         const msgs = (tJson.messages as GmailRawMessage[] | undefined) ?? [];
         allRawMessages.push(...msgs);
@@ -383,6 +390,11 @@ export class GoogleGmailMcpAdapter implements ProviderAdapter {
       displayTitle: "UI Probe",
       labelMaxThreads: 10,
       labelLookbackDays: 30,
+      accessMode: "read_only",
+      effectiveAccessMode: "read_only",
+      allowedRecipients: [],
+      maxDraftsPerDay: 20,
+      maxSendsPerDay: 5,
     };
 
     const client = this.getClient(fakeScope);

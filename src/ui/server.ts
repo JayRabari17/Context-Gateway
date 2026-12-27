@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { GatewayDatabase } from "../storage/db.js";
 import type { SecretStore } from "../storage/secrets.js";
+import { GatewayProviderRegistry } from "../upstream/registry.js";
 import { handleApiRoute, readJsonBody, sendJson, type UiRouteContext } from "./routes.js";
 import { AUTH_HTML, AUTH_JS, APP_JS, INDEX_HTML, STYLES_CSS } from "./web/assets.js";
 
@@ -19,10 +20,9 @@ const STRICT_CSP = [
 ].join("; ");
 
 function constantTimeEquals(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, "utf8");
-  const bufB = Buffer.from(b, "utf8");
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB) && a.length === b.length;
 }
 
 function parseCookies(header: string | undefined): Map<string, string> {
@@ -61,6 +61,8 @@ export interface EphemeralUiServerOptions {
   gatewayDb: GatewayDatabase;
   secretStore: SecretStore;
   idleTimeoutMs?: number;
+  maxSessionLifetimeMs?: number;
+  initialWorkspacePath?: string;
   upstreamTransportFactory?: UiRouteContext["upstreamTransportFactory"];
   onClosed?: () => void;
 }
@@ -76,9 +78,9 @@ export interface EphemeralUiServerHandle {
 /**
  * Ephemeral hardened Mapping UI server bound strictly to 127.0.0.1:0 with:
  * - 256-bit cryptographic bootstrap token exchanged once for an HttpOnly SameSite=Strict cookie
- * - Strict Host + Origin DNS-rebinding & CSRF checks (403 Forbidden on mismatch)
+ * - Strict Host + Origin + Sec-Fetch-Site DNS-rebinding & CSRF checks (403 Forbidden on mismatch)
  * - Strict CSP (default-src 'self', zero inline scripts)
- * - Automatic idle watchdog shutdown + clean Save & Shut Down
+ * - Automatic idle watchdog + absolute session lifetime cap + clean Save & Shut Down
  */
 export async function startEphemeralUiServer(
   options: EphemeralUiServerOptions
@@ -87,12 +89,16 @@ export async function startEphemeralUiServer(
   const initialBootstrapToken = activeBootstrapToken;
   const sessionToken = crypto.randomBytes(32).toString("hex");
   const idleTimeoutMs = options.idleTimeoutMs ?? 5 * 60 * 1000;
+  const maxSessionLifetimeMs = options.maxSessionLifetimeMs ?? 30 * 60 * 1000;
+
+  const providerRegistry = new GatewayProviderRegistry(options.secretStore, "ui");
 
   let actualPort = 0;
   let expectedHost = "";
   let expectedOrigin = "";
   let closed = false;
   let idleTimer: NodeJS.Timeout | null = null;
+  let maxLifetimeTimer: NodeJS.Timeout | null = null;
 
   let server: http.Server;
 
@@ -103,6 +109,11 @@ export async function startEphemeralUiServer(
       clearTimeout(idleTimer);
       idleTimer = null;
     }
+    if (maxLifetimeTimer) {
+      clearTimeout(maxLifetimeTimer);
+      maxLifetimeTimer = null;
+    }
+    await providerRegistry.close().catch(() => {});
     await new Promise<void>((resolve) => {
       server.closeAllConnections?.();
       server.close(() => resolve());
@@ -132,11 +143,16 @@ export async function startEphemeralUiServer(
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", expectedOrigin);
 
-    // 2. Strict Origin header check on mutating requests (CSRF protection)
+    // 2. Strict Origin + Sec-Fetch-Site check on mutating requests (CSRF protection)
     if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
       const originHeader = req.headers.origin;
       if (!originHeader || originHeader !== expectedOrigin) {
         sendJson(res, 403, { error: "Forbidden: invalid Origin header" });
+        return;
+      }
+      const secFetchSite = req.headers["sec-fetch-site"];
+      if (typeof secFetchSite === "string" && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+        sendJson(res, 403, { error: "Forbidden: cross-site request blocked" });
         return;
       }
     }
@@ -205,6 +221,9 @@ export async function startEphemeralUiServer(
         await handleApiRoute(req, res, url, {
           gatewayDb: options.gatewayDb,
           secretStore: options.secretStore,
+          providerRegistry,
+          initialWorkspacePath: options.initialWorkspacePath,
+          idleTimeoutMs,
           upstreamTransportFactory: options.upstreamTransportFactory,
           onShutdownRequested: () => {
             void close();
@@ -246,6 +265,12 @@ export async function startEphemeralUiServer(
   });
 
   resetIdleTimer();
+  if (maxSessionLifetimeMs > 0) {
+    maxLifetimeTimer = setTimeout(() => {
+      void close();
+    }, maxSessionLifetimeMs);
+    maxLifetimeTimer.unref?.();
+  }
 
   return {
     port: actualPort,

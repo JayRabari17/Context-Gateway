@@ -1,8 +1,9 @@
 {
   "name": "@jayrabari/context-gateway",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
-  "description": "Security-first, folder-scoped MCP context gateway for Gmail and Microsoft Teams / Work IQ",
+  "license": "MIT",
+  "description": "Local, security-first, folder-scoped MCP gateway for 17 providers (Gmail, Teams, Slack, Discord, Linear, GitHub, Jira, Notion, Confluence, Google Drive, Google Calendar, Sentry, PagerDuty, Zendesk) with strict read/write isolation.",
   "type": "module",
   "engines": {
     "node": ">=24.12.0"

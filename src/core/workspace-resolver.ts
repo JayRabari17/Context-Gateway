@@ -34,6 +34,7 @@ const IDE_WORKSPACE_ENV_VARS = [
 ] as const;
 
 export function hasRelativeTraversal(rawPath: string): boolean {
+  if (rawPath.includes("\0")) return true;
   const cleaned = stripExtendedWindowsPrefix(rawPath.trim());
   return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(cleaned);
 }
@@ -64,20 +65,45 @@ function normalizeGitRemoteUrl(rawUrl: string): string {
 export function readGitRemoteFingerprint(repoRoot: string): string | null {
   try {
     const dotGit = path.join(repoRoot, ".git");
-    if (!fs.existsSync(dotGit)) return null;
+    let dotGitLstat: fs.Stats;
+    try {
+      dotGitLstat = fs.lstatSync(dotGit);
+    } catch {
+      return null;
+    }
+    if (dotGitLstat.isSymbolicLink()) return null;
 
     let gitDir = dotGit;
-    const stat = fs.statSync(dotGit);
-    if (stat.isFile()) {
+    if (dotGitLstat.isFile()) {
       const content = fs.readFileSync(dotGit, "utf8");
       const match = /^gitdir:\s*(.+)$/im.exec(content);
       if (!match?.[1]) return null;
       const rawGitDir = match[1].trim();
+      if (rawGitDir.includes("\0")) return null;
       gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(repoRoot, rawGitDir);
+
+      // Support git worktrees where shared config lives in `commondir`
+      const commonDirFile = path.join(gitDir, "commondir");
+      if (fs.existsSync(commonDirFile) && !fs.lstatSync(commonDirFile).isSymbolicLink()) {
+        const commonRel = fs.readFileSync(commonDirFile, "utf8").trim();
+        if (commonRel && !commonRel.includes("\0")) {
+          const commonDir = path.isAbsolute(commonRel)
+            ? commonRel
+            : path.resolve(gitDir, commonRel);
+          const commonConfig = path.join(commonDir, "config");
+          if (fs.existsSync(commonConfig)) {
+            gitDir = commonDir;
+          }
+        }
+      }
     }
 
     const configPath = path.join(gitDir, "config");
     if (!fs.existsSync(configPath)) return null;
+    const configStat = fs.lstatSync(configPath);
+    if (configStat.isSymbolicLink() || !configStat.isFile() || configStat.size > 262_144) {
+      return null;
+    }
 
     const configText = fs.readFileSync(configPath, "utf8");
     const originSection = /\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/i.exec(configText);
@@ -135,14 +161,16 @@ export function resolveCanonicalWorkspace(
     if (hasRelativeTraversal(candidateRaw)) {
       throw new PathTraversalError("Relative path traversal ('..') is not permitted in workspace path");
     }
-    if (!fs.existsSync(candidateRaw)) {
+    let canonicalPath: string;
+    try {
+      canonicalPath = canonicalizeExistingPath(candidateRaw);
+    } catch {
       throw new WorkspaceNotFoundError("Specified workspace path does not exist");
     }
-    const stat = fs.statSync(candidateRaw);
+    const stat = fs.statSync(canonicalPath);
     if (!stat.isDirectory()) {
       throw new WorkspaceNotFoundError("Specified workspace path is not a directory");
     }
-    const canonicalPath = canonicalizeExistingPath(candidateRaw);
     return {
       canonicalPath,
       pathHash: sha256Hex(canonicalPath),
@@ -154,11 +182,12 @@ export function resolveCanonicalWorkspace(
   if (hasRelativeTraversal(rawCwd)) {
     throw new PathTraversalError("Relative path traversal ('..') is not permitted in cwd");
   }
-  if (!fs.existsSync(rawCwd)) {
+  let canonicalCwd: string;
+  try {
+    canonicalCwd = canonicalizeExistingPath(rawCwd);
+  } catch {
     throw new WorkspaceNotFoundError("Working directory does not exist");
   }
-
-  const canonicalCwd = canonicalizeExistingPath(rawCwd);
   const gitRoot = findGitRootUpward(canonicalCwd);
   if (gitRoot) {
     return {

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 
+const MAX_MANIFEST_BYTES = 65_536;
+
 /**
  * Optional shareable `.context-gateway.json` repository manifest.
  * Strictly permits tenant-wide non-secret identifiers (`teams_channel`, `gmail_label`)
@@ -29,9 +31,20 @@ export function validateRepoManifest(
   repoRoot: string
 ): { found: false } | { found: true; valid: true; manifest: RepoManifest } | { found: true; valid: false; error: string } {
   const manifestPath = path.join(repoRoot, ".context-gateway.json");
-  if (!fs.existsSync(manifestPath)) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(manifestPath);
+  } catch {
     return { found: false };
   }
+
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return { found: true, valid: false, error: ".context-gateway.json must be a regular non-symlink file" };
+  }
+  if (stat.size > MAX_MANIFEST_BYTES) {
+    return { found: true, valid: false, error: `.context-gateway.json exceeds maximum size (${MAX_MANIFEST_BYTES} bytes)` };
+  }
+
   try {
     const raw = fs.readFileSync(manifestPath, "utf8");
     const parsed = JSON.parse(raw) as unknown;

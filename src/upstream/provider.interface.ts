@@ -8,6 +8,35 @@ export interface ReadScopeRequest {
   sinceIso?: string;
 }
 
+export interface CreateDraftRequest {
+  scope: AuthorizedScope;
+  recipients: string[];
+  subject: string;
+  bodyText: string;
+}
+
+export interface CreateDraftResult {
+  draftId: string;
+  scopeKind: ScopeKind;
+  externalId: string;
+  status: "draft_created";
+}
+
+export interface SendApprovedReplyRequest {
+  scope: AuthorizedScope;
+  recipients: string[];
+  subject: string;
+  bodyText: string;
+  actionId: string;
+}
+
+export interface SendApprovedReplyResult {
+  messageId: string;
+  scopeKind: ScopeKind;
+  externalId: string;
+  status: "sent";
+}
+
 export interface NormalizedConversation {
   externalId: string;
   scopeKind: ScopeKind;
@@ -40,16 +69,24 @@ export class UpstreamToolNotAllowedError extends Error {
   }
 }
 
-function canonicalizeJson(value: unknown): unknown {
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function canonicalizeJson(value: unknown, parentKey?: string): unknown {
   if (Array.isArray(value)) {
-    return value.map(canonicalizeJson);
+    const mapped = value.map((item) => canonicalizeJson(item));
+    if (parentKey === "required" && mapped.every((v) => typeof v === "string")) {
+      return [...(mapped as string[])].sort(compareCodeUnits);
+    }
+    return mapped;
   }
   if (value !== null && typeof value === "object") {
     const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    for (const key of Object.keys(value as Record<string, unknown>).sort(compareCodeUnits)) {
       const v = (value as Record<string, unknown>)[key];
       if (v !== undefined) {
-        sorted[key] = canonicalizeJson(v);
+        sorted[key] = canonicalizeJson(v, key);
       }
     }
     return sorted;
@@ -58,8 +95,8 @@ function canonicalizeJson(value: unknown): unknown {
 }
 
 /**
- * Computes a deterministic SHA-256 hash over the allowlisted upstream tool
- * definitions (names, descriptions, and JSON input schemas).
+ * Computes a deterministic, locale-independent SHA-256 hash over the allowlisted
+ * upstream tool definitions (names, descriptions, and JSON input schemas).
  */
 export function computeToolSchemaHash(
   tools: ReadonlyArray<ToolSchemaDefinition>,
@@ -75,7 +112,7 @@ export function computeToolSchemaHash(
       description: t.description ?? "",
       inputSchema: canonicalizeJson(t.inputSchema ?? {}),
     }))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => compareCodeUnits(a.name, b.name));
 
   return crypto
     .createHash("sha256")
@@ -86,5 +123,7 @@ export function computeToolSchemaHash(
 export interface ProviderAdapter {
   readonly providerType: string;
   readScope(req: ReadScopeRequest): Promise<NormalizedConversation>;
+  createDraft?(req: CreateDraftRequest): Promise<CreateDraftResult>;
+  sendApprovedReply?(req: SendApprovedReplyRequest): Promise<SendApprovedReplyResult>;
   close?(): Promise<void>;
 }
